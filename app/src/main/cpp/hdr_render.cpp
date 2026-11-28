@@ -5,6 +5,9 @@
 #include "hdr_common.h"
 #include "hdr_drc.h"
 
+// 高光解饱和的目标上限：把最大通道收到这里，留 0.5% 余量给后面的插值与量化
+constexpr float kHiSatCeil = 0.995f;
+
 // DRC 增益图分辨率的分母：8 = 原来的 1/8，4 = 1/4，2 = 1/2
 #define DRcDiv 8
 
@@ -731,6 +734,41 @@ void render(const uint16_t *raw, int w, int h,
                     const float f = pos - (float) i0;
                     return tone[i0] + (tone[i0 + 1] - tone[i0]) * f;
                 };
+                // ---- 高光解饱和（在色调曲线之前）----
+                //
+                // 实测依据：同一场景 RAW 里 99.9% 像素在 66% 白点以下（没削顶），
+                // 但成片有 2.05% 的像素被裁到 255；其中 79.8% 是 **R 通道**先顶，
+                // 有色削顶像素平均 RGB = (250,189,47)——饱和橙色的高光糊成一片死色。
+                //
+                // 原因：DRC 保证的是**亮度**落在 0..1，但白平衡（钨丝灯 R 增益≈1.9）
+                // 和 3×3 矩阵会让**单个通道**远超 1.0。而曲线对 x>=1 是硬钳
+                // （psCurve(x,1.0) 直接 return 1.0，调用处还有 std::min），
+                // 那个通道就彻底没有层次了。
+                //
+                // 做法：只在真的要溢出时才动手——把色度朝亮度收，收到恰好让最大通道
+                // 落到 0.995 为止（收得越少越好，保住颜色）。如果连亮度本身都超了，
+                // 再整像素按比例压暗。
+                {
+                    const float y = 0.299f * r2 + 0.587f * g2 + 0.114f * b2;
+                    float mx = std::max(r2, std::max(g2, b2));
+                    if (mx > 1.f) {
+                        if (y < kHiSatCeil && mx > y) {
+                            // 需要去掉多少色度：(mx - y) 收到 (ceiling - y)
+                            float k = 1.f - (kHiSatCeil - y) / (mx - y);
+                            k = clampf(k, 0.f, 1.f);
+                            r2 = y + (r2 - y) * (1.f - k);
+                            g2 = y + (g2 - y) * (1.f - k);
+                            b2 = y + (b2 - y) * (1.f - k);
+                        }
+                        // 亮度本身超了就整体缩，保色相
+                        const float mx2 = std::max(r2, std::max(g2, b2));
+                        if (mx2 > kHiSatCeil) {
+                            const float sc = kHiSatCeil / mx2;
+                            r2 *= sc; g2 *= sc; b2 *= sc;
+                        }
+                    }
+                }
+
                 float fr = lutAt(std::min(r2, 1.f));
                 float fg = lutAt(std::min(g2, 1.f));
                 float fb = lutAt(std::min(b2, 1.f));
